@@ -453,3 +453,48 @@ func TestWorkshopOrderFullRodRepairChargesEveryWornPart(t *testing.T) {
 		}
 	}
 }
+
+// TestWorkshopOrderMultiPartSettlesServerPrice 复现多件订单：客户端确认合计恒少
+// 1 银，服务端按实际下单零件结算，不能因为报价不符拒绝整笔订单。
+func TestWorkshopOrderMultiPartSettlesServerPrice(t *testing.T) {
+	srv, db := newStaticRigTestServer(t)
+	t.Cleanup(func() { _ = db.Close() })
+	ctx := t.Context()
+	reel, gearID := seedWornWorkshopReel(t, srv, db, .8, .2, .5, .5)
+	fields := snapshotFields(t, mustItem(t, db, reel.GUID).FieldsJSON)
+	bearing, bearingDef := snapshotPart(t, srv, fields, reelPartCatBearing)
+	if bearing == nil || bearingDef == nil {
+		t.Fatal("轴承部件缺失")
+	}
+	if _, err := db.EnsureProfile(ctx, 1000001); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateBalance(ctx, 1000001, 100000, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	want := workshopPartRepairPrice(.8) + workshopPartRepairPrice(.5)
+	clientQuote := uint64(workshopPartRepairPrice(.5))
+	req := proto.Args524(proto.StrVal("workshop_01"), wiregen.MustMakeObj("nfmkdcbnkhp", map[int]*proto.Value{
+		0: proto.Guid(reel.GUID),
+		1: proto.Args(proto.S("503"),
+			workshopOrderLine(reelPartCatGear, gearID),
+			workshopOrderLine(reelPartCatBearing, bearingDef.ItemID)),
+		2: proto.U32(0),
+		3: proto.U64(clientQuote),
+	}))
+	ok, charged := runWorkshopOrderViaDispatch(t, srv, req)
+	if !ok {
+		t.Fatal("多件订单不应因客户端报价不符被拒绝")
+	}
+	if charged != want {
+		t.Fatalf("多件订单扣费=%d，期望按两件结算 %d", charged, want)
+	}
+	fresh := mustItem(t, db, reel.GUID)
+	ff := snapshotFields(t, fresh.FieldsJSON)
+	for _, cat := range []int64{reelPartCatGear, reelPartCatBearing} {
+		p, _ := snapshotPart(t, srv, ff, cat)
+		if reelChildDurability(p) != 1 {
+			t.Fatalf("品类 %d 的零件应修好", cat)
+		}
+	}
+}

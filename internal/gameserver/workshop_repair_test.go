@@ -110,44 +110,6 @@ func TestWorkshopSameModelPartRepairKeepsRodBody(t *testing.T) {
 	}
 }
 
-func TestWorkshopOrderRejectsLowClientQuote(t *testing.T) {
-	srv, db := newStaticRigTestServer(t)
-	rod, partID := seedWornWorkshopRod(t, srv, db, .8, .5)
-	ctx := t.Context()
-	const uid = int64(1000001)
-	if _, err := db.EnsureProfile(ctx, uid); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.UpdateBalance(ctx, uid, 1000, 0, 0); err != nil {
-		t.Fatal(err)
-	}
-
-	c := &Ctx{
-		Sess: newProbeSess(srv), Main: 21, Sub: 3,
-		Tree: snapshotWorkshopRequestPart(rod.GUID, 4, partID, 1),
-		Log:  logging.Discard(),
-	}
-	if _, ok := hWorkshopOrder(c); ok {
-		t.Fatal("1 银币伪造报价应被拒绝")
-	}
-	profile, err := db.GetProfile(ctx, uid)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if profile.Silver != 1000 {
-		t.Fatalf("报价被拒绝后余额应保持 1000，实得 %d", profile.Silver)
-	}
-	fresh := mustItem(t, db, rod.GUID)
-	if fresh.Durability != .5 {
-		t.Fatalf("报价被拒绝后本体耐久应保持 0.5，实得 %v", fresh.Durability)
-	}
-	fields := snapshotFields(t, fresh.FieldsJSON)
-	part, _ := snapshotPart(t, srv, fields, 4)
-	if got := snapshotFloat(part.Fields, part.Class, csDurability); math.Abs(got-.8) > 1e-6 {
-		t.Fatalf("报价被拒绝后竿柄耐久应保持 0.8，实得 %v", got)
-	}
-}
-
 func TestWorkshopOrderRollsBackWalletWhenItemWriteFails(t *testing.T) {
 	srv, db := newStaticRigTestServer(t)
 	rod, partID := seedWornWorkshopRod(t, srv, db, .8, .5)
@@ -554,7 +516,8 @@ func TestWorkshopReelRepairAcceptsAggregatedClientQuote(t *testing.T) {
 	}
 }
 
-func TestWorkshopReelRepairRejectsLowQuote(t *testing.T) {
+// 客户端报价只作诊断：低于服务端价也按服务端价结算，不整笔拒绝。
+func TestWorkshopReelRepairLowQuoteSettlesServerPrice(t *testing.T) {
 	srv, db := newStaticRigTestServer(t)
 	defer db.Close()
 	reel, gearID := seedWornWorkshopReel(t, srv, db, .8, .2, .5, .5)
@@ -572,14 +535,19 @@ func TestWorkshopReelRepairRejectsLowQuote(t *testing.T) {
 		Tree: snapshotWorkshopRequestPart(reel.GUID, uint32(reelPartCatGear), gearID, 1),
 		Log:  logging.Discard(),
 	}
-	if _, ok := hWorkshopOrder(c); ok {
-		t.Fatal("低于所选部件修理价的客户端报价应被拒绝")
+	if _, ok := hWorkshopOrder(c); !ok {
+		t.Fatal("低报价不应拒绝订单")
 	}
 	profile, err := db.GetProfile(ctx, uid)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if profile.Silver != 10000 {
-		t.Fatalf("低报价被拒绝后余额应保持 10000，实得 %d", profile.Silver)
+	if want := int64(10000 - workshopPartRepairPrice(.8)); profile.Silver != want {
+		t.Fatalf("低报价应按服务端价结算，余额应为 %d，实得 %d", want, profile.Silver)
+	}
+	fields := snapshotFields(t, mustItem(t, db, reel.GUID).FieldsJSON)
+	gear, _ := snapshotPart(t, srv, fields, reelPartCatGear)
+	if reelChildDurability(gear) != 1 {
+		t.Fatal("齿轮应修好")
 	}
 }
